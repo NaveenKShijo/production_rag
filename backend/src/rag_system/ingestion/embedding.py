@@ -1,3 +1,4 @@
+import math
 from typing import Any
 
 import httpx
@@ -9,6 +10,10 @@ class EmbeddingConfigurationError(RuntimeError):
     """Raised when Voyage credentials are not configured."""
 
 
+class EmbeddingProviderError(RuntimeError):
+    """Raised when Voyage fails or returns an invalid embedding response."""
+
+
 class VoyageEmbeddingClient:
     """Small async HTTP adapter for Voyage embeddings with explicit request fields."""
 
@@ -17,6 +22,13 @@ class VoyageEmbeddingClient:
         self.http_client = http_client
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return await self._embed(texts, input_type="document")
+
+    async def embed_query(self, query: str) -> list[float]:
+        vectors = await self._embed([query], input_type="query")
+        return vectors[0]
+
+    async def _embed(self, texts: list[str], input_type: str) -> list[list[float]]:
         if not texts:
             return []
         if self.settings.voyage_api_key is None:
@@ -38,24 +50,49 @@ class VoyageEmbeddingClient:
                     json={
                         "input": batch,
                         "model": self.settings.voyage_embedding_model,
-                        "input_type": "document",
+                        "input_type": input_type,
                     },
                 )
                 if response.is_error:
-                    raise RuntimeError(
+                    raise EmbeddingProviderError(
                         f"Voyage embeddings request failed with HTTP {response.status_code}"
                     )
-                data: Any = response.json().get("data")
+                try:
+                    body: Any = response.json()
+                except ValueError as exc:
+                    raise EmbeddingProviderError(
+                        "Voyage embeddings response was not valid JSON"
+                    ) from exc
+                data = body.get("data") if isinstance(body, dict) else None
                 if not isinstance(data, list):
-                    raise TypeError("Voyage embeddings response did not contain data")
-                ordered = sorted(data, key=lambda item: int(item["index"]))
-                batch_vectors = [item["embedding"] for item in ordered]
+                    raise EmbeddingProviderError("Voyage embeddings response did not contain data")
+                try:
+                    ordered = sorted(data, key=lambda item: int(item["index"]))
+                    batch_vectors = [item["embedding"] for item in ordered]
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise EmbeddingProviderError(
+                        "Voyage embeddings response contained invalid vectors"
+                    ) from exc
                 if len(batch_vectors) != len(batch):
-                    raise RuntimeError("Voyage returned a different number of embeddings")
-                if any(len(vector) != self.settings.qdrant_dense_vector_size for vector in batch_vectors):
-                    raise RuntimeError("Voyage embedding dimensions do not match Qdrant settings")
+                    raise EmbeddingProviderError("Voyage returned a different number of embeddings")
+                if any(
+                    not isinstance(vector, list)
+                    or len(vector) != self.settings.qdrant_dense_vector_size
+                    or any(
+                        not isinstance(value, (int, float))
+                        or isinstance(value, bool)
+                        or not math.isfinite(value)
+                        for value in vector
+                    )
+                    for vector in batch_vectors
+                ):
+                    raise EmbeddingProviderError(
+                        "Voyage embedding dimensions do not match Qdrant settings"
+                    )
                 vectors.extend(batch_vectors)
             return vectors
+        except httpx.HTTPError as exc:
+            raise EmbeddingProviderError("Voyage embeddings request failed") from exc
         finally:
             if owns_client:
                 await client.aclose()

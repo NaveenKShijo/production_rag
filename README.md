@@ -1,7 +1,7 @@
 # Production RAG
 
-Production-oriented RAG application. Phases 1 and 2 establish local infrastructure, document
-schemas, hybrid vector indexing, and the ingestion API.
+Production-oriented RAG application. Phases 1 through 3 establish local infrastructure, document
+schemas, hybrid vector indexing, ingestion, and grounded question answering.
 
 ## Local setup
 
@@ -33,3 +33,19 @@ The generation API key is not used by ingestion.
 
 PII is redacted locally before parent chunks are stored or child chunks are embedded. The original
 upload bytes are processed in memory and are not persisted.
+
+## Grounded Q&A
+
+Set `VOYAGE_API_KEY` and `LLM_API_KEY` in `.env` before querying. Generation uses Groq
+`openai/gpt-oss-120b`; `LLM_MODEL` and `LLM_API_BASE_URL` are configurable, and `LLM_PROVIDER` is
+currently set to `groq`. `RERANK_THRESHOLD` defaults to `0.35`. Queries below that Voyage reranking
+score threshold return an explicit abstention without calling the generator.
+
+- `POST /api/v1/query` accepts `{ "query": "...", "chat_history": [], "document_ids": [] }`.
+- Follow-up queries are rewritten using their recent conversation history. Search uses a single
+  Qdrant dense and BM25 prefetch with reciprocal-rank fusion, followed by Voyage `rerank-2`.
+- Responses contain `answer`, `abstained`, and citations. Inline `[doc N]` labels match each
+  citation's numeric `doc_id`; citation records include the source filename, page, section, snippet,
+  and reranker score.
+- The generator sees only hydrated parent passages. Missing, malformed, or uncited model responses
+  fail closed with an abstention.
