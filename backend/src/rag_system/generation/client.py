@@ -1,8 +1,10 @@
+from time import perf_counter
 from typing import Any
 
 import httpx
 
 from rag_system.config import get_settings
+from rag_system.observability.tracing import observation
 
 
 class LLMConfigurationError(RuntimeError):
@@ -32,32 +34,60 @@ class GroqChatClient:
         owns_client = self.http_client is None
         client = self.http_client or httpx.AsyncClient(timeout=90.0)
         endpoint = f"{self.settings.llm_api_base_url.rstrip('/')}/chat/completions"
+        started = perf_counter()
         try:
-            response = await client.post(
-                endpoint,
-                headers={
-                    "Authorization": f"Bearer {self.settings.llm_api_key.get_secret_value()}"
-                },
-                json={
+            with observation(
+                "llm_completion",
+                as_type="generation",
+                input={"messages": messages},
+                metadata={
                     "model": self.settings.llm_model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "response_format": {"type": "json_object"},
+                    "provider": getattr(self.settings, "llm_provider", "groq"),
                 },
-            )
-            if response.is_error:
-                raise LLMProviderError(
-                    f"Generation provider request failed with HTTP {response.status_code}"
+            ) as span:
+                response = await client.post(
+                    endpoint,
+                    headers={
+                        "Authorization": f"Bearer {self.settings.llm_api_key.get_secret_value()}"
+                    },
+                    json={
+                        "model": self.settings.llm_model,
+                        "messages": messages,
+                        "temperature": temperature,
+                        "response_format": {"type": "json_object"},
+                    },
                 )
-            body: Any = response.json()
-            content = body["choices"][0]["message"]["content"]
-            if isinstance(content, list):
-                content = "".join(
-                    item.get("text", "") for item in content if isinstance(item, dict)
+                if response.is_error:
+                    raise LLMProviderError(
+                        f"Generation provider request failed with HTTP {response.status_code}"
+                    )
+                body: Any = response.json()
+                content = body["choices"][0]["message"]["content"]
+                if isinstance(content, list):
+                    content = "".join(
+                        item.get("text", "") for item in content if isinstance(item, dict)
+                    )
+                if not isinstance(content, str) or not content.strip():
+                    raise LLMProviderError("Generation provider returned an empty response")
+                usage = body.get("usage", {}) if isinstance(body, dict) else {}
+                usage_details = {
+                    key: usage[source]
+                    for key, source in (
+                        ("input", "prompt_tokens"),
+                        ("output", "completion_tokens"),
+                        ("total", "total_tokens"),
+                    )
+                    if isinstance(usage, dict) and isinstance(usage.get(source), int)
+                }
+                span.update(
+                    output=content.strip(),
+                    usage_details=usage_details or None,
+                    metadata={
+                        "model": body.get("model", self.settings.llm_model),
+                        "latency_ms": round((perf_counter() - started) * 1000, 2),
+                    },
                 )
-            if not isinstance(content, str) or not content.strip():
-                raise LLMProviderError("Generation provider returned an empty response")
-            return content.strip()
+                return content.strip()
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
             raise LLMProviderError("Generation provider request failed") from exc
         finally:

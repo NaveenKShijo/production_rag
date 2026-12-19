@@ -60,16 +60,33 @@ class IngestionPipeline:
             await session.commit()
 
             try:
-                elements = clean_elements(await self.parser.parse(document.filename, content))
+                async def save_transform_job(job):
+                    metadata = dict(document.metadata_json or {})
+                    if job is None:
+                        metadata.pop("unstructured_transform_job", None)
+                    else:
+                        metadata["unstructured_transform_job"] = job
+                    document.metadata_json = metadata
+                    await session.commit()
+
+                elements = clean_elements(await self.parser.parse(
+                    document.filename,
+                    content,
+                    saved_job=(document.metadata_json or {}).get("unstructured_transform_job"),
+                    save_job=save_transform_job,
+                ))
                 raw_document_text = normalized_document_text(elements)
                 if not raw_document_text:
                     raise ValueError("Document parsing produced no usable text")
-                document.content_hash = sha256_hex(raw_document_text.encode("utf-8"))
+                document.content_hash = sha256_hex(
+                    (document.scope + "\0" + raw_document_text).encode("utf-8")
+                )
 
                 duplicate = await session.scalar(
                     select(Document)
                     .where(
                         Document.content_hash == document.content_hash,
+                        Document.scope == document.scope,
                         Document.status == "indexed",
                         Document.id != document.id,
                     )
@@ -95,7 +112,7 @@ class IngestionPipeline:
                 document.status = "indexed"
                 document.error_message = None
                 await session.commit()
-            except Exception as exc:  # noqa: BLE001 - background failures must be persisted
+            except Exception as exc:
                 await session.rollback()
                 if qdrant:
                     await self._rollback_qdrant(qdrant, ledger)
@@ -105,6 +122,7 @@ class IngestionPipeline:
                     failed.error_message = type(exc).__name__
                     await session.commit()
                 logger.error("Ingestion failed for document %s (%s)", document_id, type(exc).__name__)
+                raise
             finally:
                 if qdrant:
                     await qdrant.close()
@@ -139,7 +157,7 @@ class IngestionPipeline:
         children_by_hash: dict[str, list[ChildDraft]] = {}
         for parent in parents:
             for child in build_child_chunks(parent, safe_filename):
-                digest = sha256_hex(child.content.encode("utf-8"))
+                digest = sha256_hex((document.scope + "\0" + child.content).encode("utf-8"))
                 children_by_hash.setdefault(digest, []).append(child)
         if not children_by_hash:
             raise ValueError("No child passages were created")

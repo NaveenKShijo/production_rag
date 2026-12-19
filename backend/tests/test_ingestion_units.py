@@ -214,7 +214,7 @@ async def test_new_children_embed_and_upsert_dense_sparse_points():
             self.texts = texts
             return [[0.01] * 1024 for _ in texts]
 
-    document = SimpleNamespace(id=uuid4(), filename="report.txt")
+    document = SimpleNamespace(id=uuid4(), filename="report.txt", scope="test-session")
     session = SimpleNamespace(
         add=Mock(),
         add_all=Mock(),
@@ -278,6 +278,9 @@ async def test_voyage_adapter_sends_document_input_and_orders_embeddings(monkeyp
         voyage_api_key=SecretStr("local-test-secret"),
         voyage_api_url="https://voyage.test/v1/embeddings",
         voyage_embedding_model="voyage-3",
+        voyage_embedding_batch_size=32,
+        voyage_embedding_batch_delay_seconds=0.0,
+        voyage_embedding_rate_limit_retries=5,
         qdrant_dense_vector_size=1024,
     )
     monkeypatch.setattr(embedding, "get_settings", lambda: settings)
@@ -303,6 +306,7 @@ async def test_pipeline_completes_document_and_persists_parent_and_child_index()
     document = SimpleNamespace(
         id=uuid4(),
         filename="report.txt",
+        scope="test-session",
         status="pending",
         error_message=None,
         content_hash=None,
@@ -342,9 +346,11 @@ async def test_pipeline_completes_document_and_persists_parent_and_child_index()
             return None
 
     class Parser:
-        async def parse(self, filename, content):
+        async def parse(self, filename, content, **kwargs):
             assert filename == "report.txt"
             assert content == b"document bytes"
+            assert kwargs["saved_job"] is None
+            await kwargs["save_job"]({"id": "job-1", "api_url": "https://transform.test/api/v2"})
             return [ParsedElement("Paragraph", "Revenue is 10.", "Finance", 1)]
 
     class Redactor:
@@ -370,6 +376,7 @@ async def test_pipeline_completes_document_and_persists_parent_and_child_index()
     await pipeline.ingest(document.id, b"document bytes")
 
     assert document.status == "indexed"
+    assert document.metadata_json["unstructured_transform_job"]["id"] == "job-1"
     assert len(document.content_hash) == 64
     assert len(session.parents) == 1
     assert isinstance(session.parents[0], ParentChunk)

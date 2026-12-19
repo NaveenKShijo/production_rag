@@ -114,6 +114,9 @@ async def test_voyage_query_embedding_uses_query_input_type(monkeypatch):
             voyage_api_key=SecretStr("test-key"),
             voyage_api_url="https://voyage.test/v1/embeddings",
             voyage_embedding_model="voyage-3",
+            voyage_embedding_batch_size=32,
+            voyage_embedding_batch_delay_seconds=0.0,
+            voyage_embedding_rate_limit_retries=5,
             qdrant_dense_vector_size=1024,
         ),
     )

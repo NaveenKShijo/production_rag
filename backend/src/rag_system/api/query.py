@@ -5,11 +5,15 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from httpx import HTTPError
 from pydantic import BaseModel, ConfigDict, Field
 from qdrant_client.http.exceptions import ApiException, ResponseHandlingException
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from rag_system.api.auth import browser_scope
+from rag_system.db.models import Document
 from rag_system.db.session import get_session
 from rag_system.generation.client import LLMConfigurationError, LLMProviderError
+from rag_system.generation.generator import ABSTENTION_MESSAGE
 from rag_system.ingestion.embedding import EmbeddingConfigurationError, EmbeddingProviderError
 from rag_system.retrieval.reranker import RerankerConfigurationError, RerankerProviderError
 from rag_system.retrieval.service import QueryService
@@ -49,7 +53,17 @@ class QueryResponse(BaseModel):
 async def query_documents(
     body: QueryRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
+    scope: Annotated[str, Depends(browser_scope)],
 ) -> QueryResponse:
+    allowed = list((await session.scalars(
+        select(Document.id).where(Document.scope.in_(["shared", scope]), Document.status == "indexed")
+    )).all())
+    if body.document_ids is not None:
+        if not set(body.document_ids).issubset(set(allowed)):
+            raise HTTPException(status_code=404, detail="Document not found")
+        allowed = list(dict.fromkeys(body.document_ids))
+    if not allowed:
+        return QueryResponse(answer=ABSTENTION_MESSAGE, abstained=True, citations=[])
     service = QueryService(session)
     try:
         result = await service.query(
@@ -59,7 +73,7 @@ async def query_documents(
                 if body.chat_history is not None
                 else None
             ),
-            document_ids=body.document_ids,
+            document_ids=allowed,
         )
     except (EmbeddingConfigurationError, RerankerConfigurationError, LLMConfigurationError) as exc:
         raise HTTPException(

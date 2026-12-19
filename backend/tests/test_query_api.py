@@ -3,6 +3,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from rag_system.api import query
+from rag_system.api.auth import browser_scope
 from rag_system.api.main import app
 from rag_system.db.session import get_session
 from rag_system.retrieval.service import QueryCitation, QueryResult
@@ -36,10 +37,15 @@ def test_query_endpoint_returns_structured_answer_and_citations(monkeypatch):
             calls["documents"] = document_ids
             return service_result
 
+    class Session:
+        async def scalars(self, statement):
+            return type("Result", (), {"all": lambda self: [document_id]})()
+
     async def override_session():
-        yield object()
+        yield Session()
 
     app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[browser_scope] = lambda: "test-session"
     monkeypatch.setattr(query, "QueryService", FakeService)
     try:
         response = TestClient(app).post(
@@ -74,6 +80,64 @@ def test_query_endpoint_returns_structured_answer_and_citations(monkeypatch):
 
 
 def test_query_endpoint_validates_empty_query():
-    response = TestClient(app).post("/api/v1/query", json={"query": ""})
-    assert response.status_code == 422
+    app.dependency_overrides[browser_scope] = lambda: "test-session"
+    try:
+        response = TestClient(app).post("/api/v1/query", json={"query": ""})
+        assert response.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
 
+
+
+def test_query_cannot_use_another_sessions_document(monkeypatch):
+    from unittest.mock import Mock
+
+    allowed_id, other_id = uuid4(), uuid4()
+
+    class Session:
+        async def scalars(self, statement):
+            return type("Result", (), {"all": lambda self: [allowed_id]})()
+
+    async def override_session():
+        yield Session()
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[browser_scope] = lambda: "test-session"
+    service = Mock()
+    monkeypatch.setattr(query, "QueryService", service)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/query", json={"query": "Question?", "document_ids": [str(other_id)]}
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 404
+    service.assert_not_called()
+
+
+def test_query_with_no_authorized_documents_abstains_without_search(monkeypatch):
+    from unittest.mock import Mock
+
+    class Session:
+        async def scalars(self, statement):
+            return type("Result", (), {"all": lambda self: []})()
+
+    async def override_session():
+        yield Session()
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[browser_scope] = lambda: "test-session"
+    service = Mock()
+    monkeypatch.setattr(query, "QueryService", service)
+    try:
+        response = TestClient(app).post("/api/v1/query", json={"query": "Question?"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    assert response.json()["abstained"] is True
+    service.assert_not_called()
+
+
+def test_session_token_is_required_before_document_access():
+    response = TestClient(app).get("/api/v1/documents")
+    assert response.status_code == 401

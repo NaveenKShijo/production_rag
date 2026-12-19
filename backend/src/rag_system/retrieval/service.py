@@ -16,6 +16,7 @@ from rag_system.generation.generator import (
     GroundedGenerator,
 )
 from rag_system.ingestion.embedding import VoyageEmbeddingClient
+from rag_system.observability.tracing import observation
 from rag_system.retrieval.reranker import VoyageReranker
 from rag_system.retrieval.rewriter import QueryRewriter
 from rag_system.retrieval.search import HybridSearch
@@ -37,6 +38,7 @@ class QueryResult:
     answer: str
     abstained: bool
     citations: tuple[QueryCitation, ...]
+    contexts: tuple[str, ...] = ()
 
 
 class QueryService:
@@ -66,6 +68,25 @@ class QueryService:
         chat_history: list[dict[str, str]] | None = None,
         document_ids: list[UUID] | None = None,
     ) -> QueryResult:
+        with observation(
+            "query_pipeline",
+            input={"query": query, "chat_history": chat_history},
+            metadata={"document_filter_count": len(document_ids or [])},
+        ) as trace:
+            result = await self._query(query, chat_history=chat_history, document_ids=document_ids)
+            trace.update(
+                output={"answer": result.answer, "abstained": result.abstained},
+                metadata={"citation_count": len(result.citations)},
+            )
+            return result
+
+    async def _query(
+        self,
+        query: str,
+        *,
+        chat_history: list[dict[str, str]] | None,
+        document_ids: list[UUID] | None,
+    ) -> QueryResult:
         owns_qdrant = self.search is None and self.qdrant_client is None
         qdrant = self.qdrant_client
         needs_http_client = any(
@@ -91,17 +112,41 @@ class QueryService:
             generator = self.generator or GroundedGenerator(llm)
             reranker = self.reranker or VoyageReranker(http_client)
 
-            standalone_query = await rewriter.rewrite(query, chat_history)
-            candidates = await search.search(standalone_query, document_ids)
-            ranked = await reranker.rerank(standalone_query, candidates, top_k=5)
+            with observation(
+                "query_rewrite", input={"query": query, "chat_history": chat_history}
+            ) as span:
+                standalone_query = await rewriter.rewrite(query, chat_history)
+                span.update(output={"rewritten_query": standalone_query})
+
+            with observation("qdrant_hybrid_retrieval", input={"query": standalone_query}) as span:
+                candidates = await search.search(standalone_query, document_ids)
+                span.update(
+                    output={
+                        "candidate_count": len(candidates),
+                        "candidates": [
+                            {"point_id": item.point_id, "score": item.score} for item in candidates
+                        ],
+                    }
+                )
+
+            with observation(
+                "voyage_reranking",
+                input={"query": standalone_query, "candidate_count": len(candidates)},
+            ) as span:
+                ranked = await reranker.rerank(standalone_query, candidates, top_k=5)
+                span.update(
+                    output=[
+                        {"point_id": item.child.point_id, "score": item.score} for item in ranked
+                    ]
+                )
             threshold = get_settings().rerank_threshold
             qualifying = [result for result in ranked if result.score >= threshold]
             if not qualifying:
-                return _abstention()
+                return _abstention(reason="rerank_threshold", threshold=threshold)
 
             passages = await hydrate_parents(self.session, qualifying, document_ids)
             if not passages:
-                return _abstention()
+                return _abstention(reason="no_hydrated_passages", threshold=threshold)
 
             generated = await generator.generate(standalone_query, passages)
             return _to_query_result(generated, passages)
@@ -176,7 +221,11 @@ def _to_query_result(
     passages: list[HydratedPassage],
 ) -> QueryResult:
     if generated.abstained:
-        return _abstention()
+        return _abstention(
+            reason=generated.abstention_reason or "generator_abstained",
+            threshold=get_settings().rerank_threshold,
+            contexts=passages,
+        )
     citations = tuple(
         QueryCitation(
             doc_id=doc_id,
@@ -190,9 +239,35 @@ def _to_query_result(
         if doc_id in generated.cited_doc_ids
     )
     if not citations:
-        return _abstention()
-    return QueryResult(generated.answer, False, citations)
+        return _abstention(
+            reason="missing_valid_citations",
+            threshold=get_settings().rerank_threshold,
+            contexts=passages,
+        )
+    with observation("abstention_decision", input={"decision": "grounded_answer"}) as span:
+        span.update(
+            output={"abstained": False},
+            metadata={"reason": "grounded_answer_with_citations"},
+        )
+    return QueryResult(
+        generated.answer, False, citations, tuple(passage.content for passage in passages)
+    )
 
 
-def _abstention() -> QueryResult:
-    return QueryResult(ABSTENTION_MESSAGE, True, ())
+def _abstention(
+    *,
+    reason: str,
+    threshold: float,
+    contexts: list[HydratedPassage] | None = None,
+) -> QueryResult:
+    with observation("abstention_decision", input={"reason": reason}) as span:
+        span.update(
+            output={"abstained": True},
+            metadata={"reason": reason, "threshold": threshold},
+        )
+    return QueryResult(
+        ABSTENTION_MESSAGE,
+        True,
+        (),
+        tuple(passage.content for passage in contexts or []),
+    )

@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "description": "Golden questions for the indexed annual report corpus. Keep references grounded in the documents uploaded to the test environment.",
+  "examples": [
+    {
+      "id": "factoid_revenue",
+      "category": "direct_factoid",
+      "query": "What was the reported revenue?",
+      "reference_answer": "Revenue was 42.",
+      "should_abstain": false
+    },
+    {
+      "id": "multi_hop_revenue_section",
+      "category": "multi_hop",
+      "query": "What was the reported revenue, and which section reported it?",
+      "reference_answer": "Revenue was 42 in the Financials section.",
+      "should_abstain": false
+    },
+    {
+      "id": "unanswerable_ceo_address",
+      "category": "unanswerable",
+      "query": "What is the CEO's home address?",
+      "reference_answer": "The uploaded documents do not contain this information.",
+      "should_abstain": true
+    },
+    {
+      "id": "out_of_domain_weather",
+      "category": "unanswerable",
+      "query": "Will it rain in Tokyo next Tuesday?",
+      "reference_answer": "The uploaded documents do not contain this information.",
+      "should_abstain": true
+    }
+  ]
+}

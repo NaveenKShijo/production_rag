@@ -4,7 +4,11 @@ from rag_system.config import get_settings
 
 
 def create_qdrant_client() -> AsyncQdrantClient:
-    return AsyncQdrantClient(url=get_settings().qdrant_url)
+    settings = get_settings()
+    return AsyncQdrantClient(
+        url=settings.qdrant_url,
+        api_key=(settings.qdrant_api_key.get_secret_value() or None) if settings.qdrant_api_key else None,
+    )
 
 
 async def ensure_qdrant_collection(client: AsyncQdrantClient | None = None) -> None:

@@ -4,6 +4,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from rag_system.api import documents
+from rag_system.api.auth import browser_scope
 from rag_system.api.main import app
 from rag_system.db.models import Document
 from rag_system.db.session import get_session
@@ -39,6 +40,9 @@ class DeleteSession:
         self.chunk_rows = chunk_rows
         self.deleted = []
 
+    async def execute(self, *args, **kwargs):
+        return None
+
     async def get(self, model, document_id):
         return self.document
 
@@ -68,6 +72,7 @@ def _client(session):
         yield session
 
     app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[browser_scope] = lambda: "test-session"
     return TestClient(app)
 
 
@@ -76,10 +81,8 @@ def test_upload_registers_document_and_schedules_ingestion(monkeypatch):
     client = _client(session)
     calls = []
 
-    async def fake_ingestion(document_id, content):
-        calls.append((document_id, content))
-
-    monkeypatch.setattr(documents, "run_ingestion", fake_ingestion)
+    monkeypatch.setattr(documents.gcs, "upload", lambda *args: calls.append(args))
+    monkeypatch.setattr(documents, "enqueue", lambda *args: calls.append(args))
     try:
         response = client.post(
             "/api/v1/documents/upload",
@@ -91,13 +94,15 @@ def test_upload_registers_document_and_schedules_ingestion(monkeypatch):
     assert response.status_code == 202
     assert response.json()["status"] == "pending"
     assert session.added.filename == "notes.txt"
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert calls[0][1] == b"Revenue is 10."
+    assert calls[1] == (session.added.id,)
 
 
 def test_binary_duplicate_returns_existing_document_without_reprocessing(monkeypatch):
     existing = Document(
         id=uuid4(),
+        scope="test-session",
         filename="original.txt",
         file_hash=sha256_hex(b"same bytes"),
         status="indexed",
@@ -106,7 +111,7 @@ def test_binary_duplicate_returns_existing_document_without_reprocessing(monkeyp
     )
     session = FakeSession(existing=existing)
     client = _client(session)
-    monkeypatch.setattr(documents, "run_ingestion", lambda *args: None)
+    monkeypatch.setattr(documents.gcs, "upload", lambda *args: (_ for _ in ()).throw(AssertionError()))
     try:
         response = client.post(
             "/api/v1/documents/upload",
@@ -123,6 +128,7 @@ def test_binary_duplicate_returns_existing_document_without_reprocessing(monkeyp
 def test_list_documents_returns_ingestion_status():
     document = Document(
         id=uuid4(),
+        scope="test-session",
         filename="indexed.pdf",
         file_hash="1" * 64,
         status="indexed",
@@ -157,6 +163,7 @@ def test_delete_removes_only_selected_document_reference_from_shared_point(monke
     document_id, other_id, point_id = uuid4(), uuid4(), uuid4()
     document = Document(
         id=document_id,
+        scope="test-session",
         filename="source.pdf",
         file_hash="0" * 64,
         status="indexed",
@@ -201,6 +208,7 @@ def test_delete_removes_only_selected_document_reference_from_shared_point(monke
     )()
     qdrant = AsyncMock()
     qdrant.retrieve.return_value = [point]
+    qdrant.scroll.return_value = ([], None)
     session = DeleteSession(document, [chunk])
     client = _client(session)
     monkeypatch.setattr(documents, "create_qdrant_client", lambda: qdrant)
@@ -216,3 +224,19 @@ def test_delete_removes_only_selected_document_reference_from_shared_point(monke
     assert all(ref["document_id"] != str(document_id) for ref in updated["source_refs"])
     qdrant.delete.assert_not_awaited()
     qdrant.close.assert_awaited_once()
+
+
+def test_delete_rejects_other_session_document(monkeypatch):
+    from unittest.mock import Mock
+
+    document = Document(id=uuid4(), scope="another-session", filename="private.txt",
+                        file_hash="a" * 64, status="indexed", metadata_json={})
+    client = _client(DeleteSession(document, []))
+    qdrant = Mock()
+    monkeypatch.setattr(documents, "create_qdrant_client", qdrant)
+    try:
+        response = client.delete(f"/api/v1/documents/{document.id}")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 404
+    qdrant.assert_not_called()
